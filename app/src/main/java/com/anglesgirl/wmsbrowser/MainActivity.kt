@@ -1,83 +1,105 @@
 package com.anglesgirl.wmsbrowser
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * 扫码枪专用 WMS 浏览器。
- *  - 加载内网 wms.pantum.com（Infor WMS）
- *  - 兼容安卓 6（minSdk=23）
- *  - 内网自签名证书信任
- *  - 全屏 + 屏幕常亮（扫码连续作业）
- *  - 扫码枪模拟键盘输入（自动聚焦，超时回退重聚焦）
- *  - 广播模式：直接收条码 → JS 填入，完全绕过输入法
- *  - **硬性禁止 IME**：除非用户“手动点击”输入框，否则 onCreateInputConnection 返回 null
+ * 扫码枪专用 WMS 浏览器（无地址栏、全屏）。
+ * - 返回到顶级不退出 App
+ * - 输入法只在手指点中输入框时弹，JS focus/扫码/方向键不弹
+ * - 上下左右方向键空间导航（左右在文本中间先移光标）
+ * - NO SESSION 立即回登录；保活 PING 可开关（菜单键）
+ * - 闪退：渲染进程崩溃自动重建、未捕获异常落盘、广播注册兼容新系统
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var webView: WebView
-    private val targetUrl = "https://wms.pantum.com"  // 内网地址（HTTPS）
-
-    /** 扫码枪广播接收器（广播模式）：收到条码 → JS 填入当前输入框。 */
+    private var webView: NoImeWebView? = null
+    private val targetUrl = "https://wms.pantum.com"
     private var scanReceiver: BroadcastReceiver? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastBackToast = 0L
+    private var rendererGoneCount = 0
 
-    /** 标记：用户是否刚“手动触摸”过输入框（触摸后短暂允许 IME）。 */
-    private var userTouchedInput = false
+    private val prefs get() = getSharedPreferences("wms", Context.MODE_PRIVATE)
+    private var keepAlive: Boolean
+        get() = prefs.getBoolean("keepalive", true)
+        set(v) = prefs.edit().putBoolean("keepalive", v).apply()
 
-    /** 常见扫码枪广播 action（不同厂商/型号不同，均注册监听） */
     private val scanActions = arrayOf(
         "android.intent.action.SCANRESULT",
-        "nl.symbol.android.intent.action.SCANRESULT",   // Zebra
-        "com.honeywell.decode.intent.action.SCAN_DECODING_RESULT", // Honeywell
-        "android.intent.action.SCAN",                    // 通用
-        "com.scanner.broadcast",                         // 国产枪通用
-        "action.com.android.scanner",                    // 部分国产
-        "android.intent.action.RECEIVE_SCANDATA_BROADCAST", // Newland (NLS-MT60/MT65/MT66, st6750 等)
-        // Jiebao / Newland ST6750 / NLS-MT 系列专用广播（来自官方 demo APK 反编译）
-        "com.jb.action.GET_SCANDATA",                    // Jiebao 标准广播
-        "com.android.server.scannerservice.broadcast",   // 系统级扫码服务广播
+        "nl.symbol.android.intent.action.SCANRESULT",
+        "com.honeywell.decode.intent.action.SCAN_DECODING_RESULT",
+        "android.intent.action.SCAN",
+        "com.scanner.broadcast",
+        "action.com.android.scanner",
+        "android.intent.action.RECEIVE_SCANDATA_BROADCAST",
+        "com.jb.action.GET_SCANDATA",
+        "com.android.server.scannerservice.broadcast"
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashLogger()
         super.onCreate(savedInstanceState)
-
-        // 全屏：隐藏状态栏
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-
-        // 常亮：扫码枪长时间扫
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // 强制软键盘默认隐藏（扫码枪扫码不弹），仅手点输入框才显示
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
-
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+        )
+        hideSystemUi()
         setupWebView()
-        setContentView(webView)
         registerScanReceiver()
-        loadTarget()
+        webView?.loadUrl(targetUrl)
+        showLastCrashIfAny()
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    private fun hideSystemUi() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemUi()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private fun setupWebView() {
-        // 使用自定义 NoImeWebView：onCreateInputConnection 拦截 IME
-        webView = NoImeWebView(this) { userTouchedInput = true }
-        val s = webView.settings
+        val wv = NoImeWebView(this)
+        webView = wv
+        val s = wv.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.allowFileAccess = true
@@ -85,55 +107,253 @@ class MainActivity : AppCompatActivity() {
         s.displayZoomControls = false
         s.useWideViewPort = true
         s.loadWithOverviewMode = true
-        // 锁死字号：扫码枪屏幕小，防止页面字被系统字体放大/缩小
         s.textZoom = 100
         s.setSupportZoom(true)
-        // 允许页面 JS 缩放（WMS 表格密集，用户可能放大看）
         s.cacheMode = WebSettings.LOAD_DEFAULT
         @Suppress("DEPRECATION")
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW)
+        wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
+        wv.addJavascriptInterface(Bridge(), "WmsNative")
 
-        // WebChromeClient：支持 alert/prompt（WMS 弹窗）
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView, newProgress: Int) {
-                super.onProgressChanged(view, newProgress)
-                if (newProgress == 100) {
-                    // 注入 viewport 修正：小屏设备锁定视口宽度，防字放大/缩小
-                    webView.evaluateJavascript(
-                        "(function(){" +
-                        "var m=document.querySelector('meta[name=viewport]');" +
-                        "if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}" +
-                        "m.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes');" +
-                        "})();", null)
-                    // 加载完成：自动聚焦输入框（扫码枪立刻能扫）——JS focus 不触发 IME（被 NoImeWebView 拦截）
-                    focusInput()
+        wv.webChromeClient = object : WebChromeClient() {}
+        wv.webViewClient = object : WebViewClient() {
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                handler.proceed() // 内网自签
+            }
+
+            @Deprecated("deprecated")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                view.loadUrl(url); return true
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                super.onPageFinished(view, url)
+                injectPageHooks()
+                hideKeyboard()
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) {
+                    Toast.makeText(this@MainActivity, "加载失败，请检查内网后点菜单键刷新", Toast.LENGTH_LONG).show()
                 }
             }
-        }
 
-        webView.webViewClient = object : WebViewClient() {
-            // 内网自签名 https 证书信任
-            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                // WMS 内网自签，信任并继续（企业内网环境）
-                handler.proceed()
+            @Deprecated("deprecated")
+            override fun onReceivedError(view: WebView, errorCode: Int, description: String?, failingUrl: String?) {
+                // 子资源错误不弹，避免刷屏/误报
             }
-            // 拦截 <a target=_blank> 等，强制在本 WebView 打开
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                view.loadUrl(url)
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // WebView 渲染进程崩溃（常见“奇怪闪退”）：不让整个 App 死，重建 WebView
+                rendererGoneCount++
+                logCrash("RenderProcessGone didCrash=${detail.didCrash()} count=$rendererGoneCount")
+                handler.post {
+                    try { (view.parent as? android.view.ViewGroup)?.removeView(view) } catch (_: Exception) {}
+                    try { view.destroy() } catch (_: Exception) {}
+                    if (webView === view) webView = null
+                    setupWebView()
+                    webView?.loadUrl(targetUrl)
+                    Toast.makeText(this@MainActivity, "页面进程异常，已自动恢复，请重新登录", Toast.LENGTH_LONG).show()
+                }
                 return true
             }
-            // 加载失败提示
-            override fun onReceivedError(view: WebView, errorCode: Int, description: String?, failingUrl: String?) {
-                Toast.makeText(this@MainActivity, "加载失败: $description", Toast.LENGTH_SHORT).show()
+        }
+        setContentView(wv)
+        wv.requestFocus()
+    }
+
+    inner class Bridge {
+        /** 页面里手指点中输入框时调用：只放行这一次 IME。 */
+        @JavascriptInterface
+        fun allowIme() {
+            runOnUiThread { webView?.allowImeOnce = true }
+        }
+
+        @JavascriptInterface
+        fun sessionExpired() {
+            runOnUiThread {
+                Toast.makeText(this@MainActivity, "会话已过期，请重新登录", Toast.LENGTH_LONG).show()
+                hideKeyboard()
             }
         }
     }
 
-    private fun loadTarget() {
-        webView.loadUrl(targetUrl)
+    private fun injectPageHooks() {
+        val ka = if (keepAlive) "true" else "false"
+        val js = """
+        (function(){
+          if (window.__wmsHooks) { window.__wmsKeepAlive=$ka; return; }
+          window.__wmsHooks=true; window.__wmsKeepAlive=$ka;
+          var m=document.querySelector('meta[name=viewport]');
+          if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}
+          m.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes');
+          var st=document.createElement('style');
+          st.textContent=':focus{outline:3px solid #ff9800 !important;outline-offset:1px;}';
+          document.head.appendChild(st);
+
+          // 手指点中输入框才允许输入法；JS focus/扫码/方向键不走这里
+          document.addEventListener('touchstart',function(e){
+            var t=e.target;
+            if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT')&&!t.readOnly&&!t.disabled){
+              try{WmsNative.allowIme();}catch(err){}
+            }
+          },true);
+
+          function onWsMessage(data){
+            try{
+              if(typeof data==='string'&&data.indexOf('NO SESSION')>=0&&!window.__wmsNoSession){
+                window.__wmsNoSession=true;
+                try{WmsNative.sessionExpired();}catch(e){}
+                setTimeout(function(){
+                  try{ if(typeof exitScreen==='function'){exitScreen();return;} }catch(e){}
+                  location.reload();
+                },300);
+              }
+            }catch(e){}
+          }
+          function hookSocket(){
+            try{
+              if(window.ws&&ws.socket&&!ws.socket.__wmsHooked){
+                ws.socket.__wmsHooked=true;
+                ws.socket.addEventListener('message',function(ev){onWsMessage(ev.data);});
+              }
+            }catch(e){}
+          }
+          hookSocket(); setInterval(hookSocket,2000);
+
+          // 保活：已登录且空闲时每90秒发协议PING（sendFinal proper queue）
+          setInterval(function(){
+            try{
+              if(!window.__wmsKeepAlive) return;
+              if(!window.ws||!ws.socket||ws.socket.readyState!==1||!ws.canSend) return;
+              if(ws.sending||(ws.length&&ws.length>0)) return;
+              if(!window.appConfig||!appConfig.st||appConfig.st==='1') return;
+              if(window.currentScreen&&currentScreen.screenName==='L1') return;
+              if(typeof generateID!=='function'||typeof ws.sendFinal!=='function') return;
+              ws.sendFinal(generateID(),'PING','PING',function(){},null,false);
+            }catch(e){}
+          },90000);
+
+          // 方向键空间导航
+          window.__wmsDpad=function(dir){
+            var els=[].slice.call(document.querySelectorAll(
+              'input:not([type=hidden]),textarea,select,button,a[href],[tabindex]'));
+            els=els.filter(function(el){
+              if(el.disabled||el.offsetParent===null) return false;
+              var r=el.getBoundingClientRect();
+              return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&
+                     r.top<innerHeight&&r.left<innerWidth;
+            });
+            if(!els.length) return 'none';
+            var cur=document.activeElement;
+            // 左右键在文本中间先移光标，到边才跳字段
+            if((dir==='left'||dir==='right')&&cur&&(cur.tagName==='INPUT'||cur.tagName==='TEXTAREA')
+               &&typeof cur.selectionStart==='number'){
+              var v=cur.value||'';
+              if(dir==='left'&&cur.selectionStart>0) return 'cursor';
+              if(dir==='right'&&cur.selectionStart<v.length) return 'cursor';
+            }
+            if(!cur||els.indexOf(cur)<0){ els[0].focus(); scrollIt(els[0]); return 'first'; }
+            var cr=cur.getBoundingClientRect(), cx=cr.left+cr.width/2, cy=cr.top+cr.height/2;
+            var best=null,bestScore=1e18;
+            els.forEach(function(el){
+              if(el===cur) return;
+              var r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
+              var dx=x-cx, dy=y-cy, primary, secondary;
+              if(dir==='up'){ if(dy>=-4) return; primary=-dy; secondary=Math.abs(dx); }
+              else if(dir==='down'){ if(dy<=4) return; primary=dy; secondary=Math.abs(dx); }
+              else if(dir==='left'){ if(dx>=-4) return; primary=-dx; secondary=Math.abs(dy); }
+              else { if(dx<=4) return; primary=dx; secondary=Math.abs(dy); }
+              var score=primary+secondary*2.5;
+              if(score<bestScore){bestScore=score;best=el;}
+            });
+            if(best){ best.focus(); scrollIt(best); return 'moved'; }
+            return 'edge';
+            function scrollIt(el){ try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){} }
+          };
+        })();
+        """.trimIndent()
+        try { webView?.evaluateJavascript(js, null) } catch (_: Exception) {}
     }
 
-    /** 注册扫码枪广播接收器。 */
+    private fun hideKeyboard() {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        } catch (_: Exception) {}
+    }
+
+    // ---- 返回：能退页退页，到顶级吞掉，绝不退出 ----
+    @Deprecated("deprecated")
+    override fun onBackPressed() {
+        val wv = webView
+        hideKeyboard()
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            val now = System.currentTimeMillis()
+            if (now - lastBackToast > 3000) {
+                lastBackToast = now
+                Toast.makeText(this, "已在最顶级，返回不会退出", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> return dpad("up")
+                KeyEvent.KEYCODE_DPAD_DOWN -> return dpad("down")
+                KeyEvent.KEYCODE_DPAD_LEFT -> return dpad("left")
+                KeyEvent.KEYCODE_DPAD_RIGHT -> return dpad("right")
+                KeyEvent.KEYCODE_MENU -> { showMenu(); return true }
+                KeyEvent.KEYCODE_BACK -> { onBackPressed(); return true }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun dpad(dir: String): Boolean {
+        val wv = webView ?: return true
+        // 先问页面：cursor=让系统移光标，其余我们已处理
+        wv.evaluateJavascript(
+            "(window.__wmsDpad?window.__wmsDpad('$dir'):'none')"
+        ) { result ->
+            if (result != null && result.contains("cursor")) {
+                // 补发一个方向键给输入框移光标（避免递归走 dispatch）
+                val code = if (dir == "left") KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            }
+        }
+        return true
+    }
+
+    private fun showMenu() {
+        val items = arrayOf(
+            "刷新页面",
+            if (keepAlive) "保活：开（点此关）" else "保活：关（点此开）",
+            "查看闪退日志",
+            "清除闪退日志"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("WMS 浏览器")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> webView?.reload()
+                    1 -> {
+                        keepAlive = !keepAlive
+                        injectPageHooks()
+                        Toast.makeText(this, if (keepAlive) "保活已开" else "保活已关", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> showCrashLog()
+                    3 -> { crashFile().delete(); Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show() }
+                }
+            }.show()
+    }
+
+    // ---- 扫码广播 ----
     private fun registerScanReceiver() {
         try {
             val filter = IntentFilter()
@@ -145,136 +365,142 @@ class MainActivity : AppCompatActivity() {
                     if (barcode.isNotEmpty()) injectBarcode(barcode)
                 }
             }
-            registerReceiver(scanReceiver, filter)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(scanReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(scanReceiver, filter)
+            }
         } catch (e: Exception) {
-            // 注册失败（部分系统限制）忽略
+            logCrash("registerReceiver: ${e.message}")
         }
     }
 
-    override fun onDestroy() {
-        try { if (scanReceiver != null) unregisterReceiver(scanReceiver) } catch (e: Exception) {}
-        webView.destroy()
-        super.onDestroy()
-    }
-
-    /** 从扫码广播 Intent 提取条码文本（不同厂商 key 不同，逐个尝试）。 */
     private fun extractBarcode(intent: Intent): String? {
         val keys = arrayOf(
-            "android.intent.extra.SCAN_BROADCAST_DATA", // Newland
-            "data", "scannerdata",  // Jiebao/ST6750: data / scannerdata
+            "android.intent.extra.SCAN_BROADCAST_DATA",
+            "data", "scannerdata",
             "SCAN_RESULT", "scan_result", "barcode", "Barcode", "text",
             "decoded_data", "SCAN_BARCODE1", "BARCODE", "value", "scanData", "code"
         )
         val ex = intent.extras ?: return null
         for (k in keys) {
             if (ex.containsKey(k)) {
-                val v = ex.getString(k)
+                val v = try { ex.getString(k) } catch (_: Exception) { null }
                 if (!v.isNullOrBlank()) return v.trim()
             }
         }
         return null
     }
 
-    /** 把条码注入 WebView 当前输入框（无焦点则聚焦第一个可见输入框），触发 input/change 事件。 */
     private fun injectBarcode(barcode: String) {
         runOnUiThread {
-            val esc = barcode.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
-            webView.evaluateJavascript(
-                """
-                (function(){
-                  var el = document.activeElement;
-                  if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) {
-                    var els = document.querySelectorAll('input,textarea');
-                    for (var i=0;i<els.length;i++){
-                      if (els[i].offsetParent !== null) { el = els[i]; break; }
-                    }
-                  }
-                  if (!el) return 'no-input';
-                  el.focus();
-                  el.value = '$esc';
-                  try { el.dispatchEvent(new Event('input', {bubbles:true})); } catch(e){}
-                  try { el.dispatchEvent(new Event('change', {bubbles:true})); } catch(e){}
-                  try { el.scrollIntoView({block:'center', inline:'nearest'}); } catch(e){}
-                  return 'ok';
-                })();
-                """.trimIndent(), null)
+            hideKeyboard()
+            val esc = barcode.replace("\\", "\\\\").replace("'", "\\'")
+                .replace("\n", "\\n").replace("\r", "")
+            try {
+                webView?.evaluateJavascript(
+                    """
+                    (function(){
+                      var el=document.activeElement;
+                      if(!el||(el.tagName!=='INPUT'&&el.tagName!=='TEXTAREA')){
+                        var els=document.querySelectorAll('input,textarea');
+                        for(var i=0;i<els.length;i++){ if(els[i].offsetParent!==null){el=els[i];break;} }
+                      }
+                      if(!el) return 'no-input';
+                      el.focus(); el.value='$esc';
+                      try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
+                      try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
+                      try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
+                      return 'ok';
+                    })();
+                    """.trimIndent(), null
+                )
+            } catch (_: Exception) {}
         }
     }
 
-    /** 聚焦页面当前可见输入框，扫码枪才能接收；并滚动到可见位置（小屏防被键盘挡）。 */
-    private fun focusInput() {
-        runOnUiThread {
-            webView.evaluateJavascript(
-                """
-                (function(){
-                  var els = document.querySelectorAll('input[type=text],input[type=password],input:not([type]),textarea,select');
-                  for (var i=0;i<els.length;i++){
-                    var el = els[i];
-                    if (el.offsetParent !== null) {
-                      el.focus();
-                      if (el.setSelectionRange) el.setSelectionRange(el.value.length, el.value.length);
-                      try { el.scrollIntoView({block:'center', inline:'nearest'}); } catch(e){}
-                      var t = el;
-                      setTimeout(function(){ try{ t.scrollIntoView(true); }catch(e){} }, 100);
-                      break;
-                    }
-                  }
-                  return 'ok';
-                })();
-                """.trimIndent(), null)
+    // ---- 闪退日志 ----
+    private fun crashFile() = File(filesDir, "crash.log")
+
+    private fun logCrash(msg: String) {
+        try {
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            crashFile().appendText("[$ts] $msg\n")
+            // 只留最近约 64KB
+            val f = crashFile()
+            if (f.length() > 65536) f.writeText(f.readText().takeLast(32768))
+        } catch (_: Exception) {}
+    }
+
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                val sw = StringWriter(); e.printStackTrace(PrintWriter(sw))
+                logCrash("Uncaught ${thread.name}: $sw")
+            } catch (_: Exception) {}
+            prev?.uncaughtException(thread, e)
         }
     }
 
-    // ---- 硬件返回键：WebView 后退 ----
-    override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+    private fun showLastCrashIfAny() {
+        try {
+            val f = crashFile()
+            if (f.exists() && f.length() > 0 && !prefs.getBoolean("crash_seen", false)) {
+                prefs.edit().putBoolean("crash_seen", true).apply()
+                Toast.makeText(this, "上次有闪退记录，菜单键可查看日志", Toast.LENGTH_LONG).show()
+            }
+        } catch (_: Exception) {}
     }
 
-    // ---- 快捷键（扫码枪可能有物理按键映射为键码）----
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_BACK -> if (webView.canGoBack()) { webView.goBack(); true } else super.onKeyDown(keyCode, event)
-            else -> super.onKeyDown(keyCode, event)
-        }
+    private fun showCrashLog() {
+        val text = try {
+            val f = crashFile()
+            if (f.exists()) f.readText().takeLast(6000) else "无记录"
+        } catch (_: Exception) { "读取失败" }
+        AlertDialog.Builder(this).setTitle("闪退日志").setMessage(text)
+            .setPositiveButton("关闭", null).show()
     }
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
+        try { webView?.onResume() } catch (_: Exception) {}
+        hideSystemUi()
     }
 
     override fun onPause() {
-        webView.onPause()
+        try { webView?.onPause() } catch (_: Exception) {}
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        try { scanReceiver?.let { unregisterReceiver(it) } } catch (_: Exception) {}
+        scanReceiver = null
+        try {
+            webView?.let { wv ->
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        } catch (_: Exception) {}
+        webView = null
+        super.onDestroy()
     }
 }
 
 /**
- * 禁止 IME 的 WebView。
- * - onCreateInputConnection：默认返回 null → 系统无法建立输入法连接 → 输入法不弹出。
- * - 仅当 `onUserTouchInput` 回调为 true（用户手动触摸输入框）后，短暂允许一次 IME。
- * - JS 调用 element.focus()、扫码枪模拟键盘、广播模式注入，**均不会触发 IME**。
+ * 输入法门控：默认不给 InputConnection（不弹）。
+ * 只有页面 touchstart 点中输入框经 Bridge 置 allowImeOnce 后放行一次；
+ * JS focus、扫码注入、方向键导航都不会弹。
  */
-class NoImeWebView(context: Context, private val onUserTouchInput: () -> Unit) : WebView(context) {
-
-    private var allowImeOnce = false
-
-    constructor(context: Context, attrs: android.util.AttributeSet) : this(context, {}) // 不会用到
-
-    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
-        // 用户手指触摸 → 允许一次 IME（下一次 onCreateInputConnection 会放行）
-        if (event.action == android.view.MotionEvent.ACTION_DOWN) {
-            allowImeOnce = true
-            onUserTouchInput()
-        }
-        return super.onTouchEvent(event)
-    }
+class NoImeWebView(context: Context) : WebView(context) {
+    @Volatile var allowImeOnce = false
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (allowImeOnce) {
             allowImeOnce = false
-            return super.onCreateInputConnection(outAttrs) // 放行：用户手动点击了
+            return super.onCreateInputConnection(outAttrs)
         }
-        return null // 拦截：扫码枪/JS focus/广播注入等场景 → 输入法不弹出
+        return null
     }
 }
