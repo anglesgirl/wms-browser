@@ -40,6 +40,7 @@ import java.util.Locale
  * - 返回到顶级不退出 App
  * - 输入法只在手指点中输入框时弹，JS focus/扫码/方向键不弹
  * - 上下左右方向键空间导航（左右在文本中间先移光标）
+ * - 扫码广播 + 文本（模拟键盘）双模式
  * - NO SESSION 立即回登录；保活 PING 可开关（菜单键）
  * - 闪退：渲染进程崩溃自动重建、未捕获异常落盘、广播注册兼容新系统
  */
@@ -51,6 +52,10 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastBackToast = 0L
     private var rendererGoneCount = 0
+
+    // 文本模式（模拟键盘）扫码：字符先攒一小批再整串注入，避免逐字 evaluateJavascript
+    private val textBuf = StringBuilder()
+    private val flushTextRunnable = Runnable { flushTextBuffer(false) }
 
     private val prefs get() = getSharedPreferences("wms", Context.MODE_PRIVATE)
     private var keepAlive: Boolean
@@ -301,17 +306,148 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> return dpad("up")
-                KeyEvent.KEYCODE_DPAD_DOWN -> return dpad("down")
-                KeyEvent.KEYCODE_DPAD_LEFT -> return dpad("left")
-                KeyEvent.KEYCODE_DPAD_RIGHT -> return dpad("right")
-                KeyEvent.KEYCODE_MENU -> { showMenu(); return true }
-                KeyEvent.KEYCODE_BACK -> { onBackPressed(); return true }
+        // 文本模式扫码枪可能整串发 ACTION_MULTIPLE
+        if (event.action == KeyEvent.ACTION_MULTIPLE) {
+            val chars = event.characters
+            if (!chars.isNullOrEmpty()) {
+                bufferText(chars)
+                return true
             }
         }
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> { flushTextBuffer(false); return dpad("up") }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { flushTextBuffer(false); return dpad("down") }
+                KeyEvent.KEYCODE_DPAD_LEFT -> { flushTextBuffer(false); return dpad("left") }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { flushTextBuffer(false); return dpad("right") }
+                KeyEvent.KEYCODE_MENU -> { flushTextBuffer(false); showMenu(); return true }
+                KeyEvent.KEYCODE_BACK -> { flushTextBuffer(false); onBackPressed(); return true }
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    // 扫码后缀回车 / 手动回车：先注入攒的字符，再给页面发 Enter 事件
+                    flushTextBuffer(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_DEL -> {
+                    if (textBuf.isNotEmpty()) {
+                        textBuf.deleteCharAt(textBuf.length - 1)
+                        scheduleFlush()
+                    } else {
+                        deleteCharBeforeCursor()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_TAB -> { flushTextBuffer(false); return dpad("down") }
+                else -> {
+                    // 文本模式（模拟键盘）：可打印字符截获注入聚焦输入框。
+                    // NoImeWebView 拦了 InputConnection，模拟键盘走系统通道进不去，
+                    // 必须在这里接；软键盘走 InputConnection 不经此路，不会重复。
+                    if (!event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed) {
+                        val uc = event.unicodeChar
+                        if (uc != 0 && !Character.isISOControl(uc)) {
+                            bufferText(uc.toChar().toString())
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        // 已截获字符的抬起事件也吞掉，避免 WebView 再处理一遍
+        if (event.action == KeyEvent.ACTION_UP && event.unicodeChar != 0 &&
+            !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed
+        ) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun bufferText(s: String) {
+        textBuf.append(s)
+        scheduleFlush()
+    }
+
+    private fun scheduleFlush() {
+        handler.removeCallbacks(flushTextRunnable)
+        // 扫码字符间隔极短，40ms 空闲即整串注入；手动打字延迟无感
+        handler.postDelayed(flushTextRunnable, 40)
+    }
+
+    private fun jsEscape(s: String) = s.replace("\\", "\\\\").replace("'", "\\'")
+        .replace("\n", "\\n").replace("\r", "")
+
+    /** 把攒下的文本注入聚焦输入框（无聚焦则找第一个可见输入框）；thenEnter 时随后发 Enter 事件。 */
+    private fun flushTextBuffer(thenEnter: Boolean) {
+        handler.removeCallbacks(flushTextRunnable)
+        val text = textBuf.toString()
+        textBuf.setLength(0)
+        if (text.isEmpty() && !thenEnter) return
+        hideKeyboard()
+        val esc = jsEscape(text)
+        val enterJs = if (thenEnter) """
+                      ['keydown','keypress','keyup'].forEach(function(type){
+                        var ev;
+                        try{ ev=new KeyboardEvent(type,{key:'Enter',code:'Enter',bubbles:true,cancelable:true}); }
+                        catch(e){ ev=document.createEvent('Event'); ev.initEvent(type,true,true); }
+                        try{Object.defineProperty(ev,'keyCode',{value:13});}catch(e){}
+                        try{Object.defineProperty(ev,'which',{value:13});}catch(e){}
+                        try{Object.defineProperty(ev,'charCode',{value:type==='keypress'?13:0});}catch(e){}
+                        el.dispatchEvent(ev);
+                      });
+        """ else ""
+        try {
+            webView?.evaluateJavascript(
+                """
+                (function(){
+                  var el=document.activeElement;
+                  if(!el||(el.tagName!=='INPUT'&&el.tagName!=='TEXTAREA')){
+                    var els=document.querySelectorAll('input,textarea');
+                    for(var i=0;i<els.length;i++){
+                      var t=(els[i].type||'').toLowerCase();
+                      if(els[i].offsetParent!==null&&!els[i].disabled&&
+                         t!=='hidden'&&t!=='checkbox'&&t!=='radio'&&t!=='button'&&t!=='submit'){
+                        el=els[i];break;
+                      }
+                    }
+                    if(el) el.focus();
+                  }
+                  if(!el) return 'no-input';
+                  var text='$esc';
+                  if(text){
+                    var s=el.selectionStart, e=el.selectionEnd;
+                    if(typeof s==='number'&&s!==null&&typeof e==='number'){
+                      el.value=el.value.slice(0,s)+text+el.value.slice(e);
+                      try{el.setSelectionRange(s+text.length,s+text.length);}catch(err){}
+                    } else {
+                      el.value=(el.value||'')+text;
+                    }
+                    try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(err){}
+                    try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(err){}
+                  }
+                  $enterJs
+                  return 'ok';
+                })();
+                """.trimIndent(), null
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun deleteCharBeforeCursor() {
+        try {
+            webView?.evaluateJavascript(
+                """
+                (function(){
+                  var el=document.activeElement;
+                  if(!el||(el.tagName!=='INPUT'&&el.tagName!=='TEXTAREA')) return;
+                  var s=el.selectionStart, e=el.selectionEnd;
+                  if(typeof s==='number'&&s!==null&&typeof e==='number'){
+                    if(s!==e){ el.value=el.value.slice(0,s)+el.value.slice(e); }
+                    else if(s>0){ el.value=el.value.slice(0,s-1)+el.value.slice(s); s=s-1; }
+                    try{el.setSelectionRange(s,s);}catch(err){}
+                  } else if(el.value){
+                    el.value=el.value.slice(0,-1);
+                  }
+                  try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(err){}
+                })();
+                """.trimIndent(), null
+            )
+        } catch (_: Exception) {}
     }
 
     private fun dpad(dir: String): Boolean {
@@ -334,6 +470,7 @@ class MainActivity : AppCompatActivity() {
         val items = arrayOf(
             "刷新页面",
             if (keepAlive) "保活：开（点此关）" else "保活：关（点此开）",
+            "扫码模式说明（广播/文本）",
             "查看闪退日志",
             "清除闪退日志"
         )
@@ -347,8 +484,11 @@ class MainActivity : AppCompatActivity() {
                         injectPageHooks()
                         Toast.makeText(this, if (keepAlive) "保活已开" else "保活已关", Toast.LENGTH_SHORT).show()
                     }
-                    2 -> showCrashLog()
-                    3 -> { crashFile().delete(); Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show() }
+                    2 -> AlertDialog.Builder(this).setTitle("扫码模式")
+                        .setMessage("广播模式和文本模式（模拟键盘）都支持，扫码枪里设哪种都行。\n\n文本模式：扫码字符直接进当前聚焦的输入框，后缀回车会触发页面回车。没聚焦时自动进第一个可见输入框。")
+                        .setPositiveButton("知道了", null).show()
+                    3 -> showCrashLog()
+                    4 -> { crashFile().delete(); Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show() }
                 }
             }.show()
     }
@@ -396,8 +536,7 @@ class MainActivity : AppCompatActivity() {
     private fun injectBarcode(barcode: String) {
         runOnUiThread {
             hideKeyboard()
-            val esc = barcode.replace("\\", "\\\\").replace("'", "\\'")
-                .replace("\n", "\\n").replace("\r", "")
+            val esc = jsEscape(barcode)
             try {
                 webView?.evaluateJavascript(
                     """
