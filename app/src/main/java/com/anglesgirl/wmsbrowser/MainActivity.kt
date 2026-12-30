@@ -26,6 +26,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.graphics.Color
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
@@ -164,7 +166,16 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
-        setContentView(wv)
+        // 顶部留白放原生层：整页（含绝对定位的灰色标题条）一起下移。
+        // 不能给 body 加 padding-top——WMS 登录页标题背景是绝对定位的，
+        // 文字被推下去、灰条留在原地，就会错位成一条奇怪的灰带（v0.7.1 实测）。
+        val root = FrameLayout(this)
+        root.setBackgroundColor(Color.WHITE)
+        val topInset = (14 * resources.displayMetrics.density).toInt()
+        root.setPadding(0, topInset, 0, 0)
+        root.addView(wv, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(root)
         wv.requestFocus()
     }
 
@@ -194,22 +205,22 @@ class MainActivity : AppCompatActivity() {
           if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}
           m.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes');
           var st=document.createElement('style');
-          // 焦点框不贴顶：页面顶部留白 + 滚动偏移（老 WebView 不认 scroll-margin，
-          // 靠下面 __wmsEnsureVisible 手动偏移兜底）
+          // 焦点框不贴顶：只靠滚动偏移（老 WebView 不认 scroll-margin，
+          // 靠下面 __wmsEnsureVisible 手动偏移兜底）。
+          // 顶部留白在原生层做，页面里绝不加 body padding（会和绝对定位标题条错位）
           st.textContent=
             ':focus{outline:3px solid #ff9800 !important;outline-offset:1px;}'+
-            'html{scroll-padding-top:96px !important;}'+
-            'body{padding-top:48px !important;}'+
+            'html{scroll-padding-top:56px !important;}'+
             'input,textarea,select,button,a[href],[tabindex]'+
-            '{scroll-margin-top:96px !important;scroll-margin-bottom:64px !important;}';
+            '{scroll-margin-top:56px !important;scroll-margin-bottom:64px !important;}';
           document.head.appendChild(st);
 
-          // 把元素滚进可视区且距顶至少96px、距底至少64px，焦点框/光标不贴边
+          // 把元素滚进可视区且距顶至少56px、距底至少64px，焦点框/光标不贴边
           window.__wmsEnsureVisible=function(el){
             try{
               el.scrollIntoView({block:'nearest',inline:'nearest'});
               var r=el.getBoundingClientRect();
-              if(r.top<96) window.scrollBy(0,r.top-96);
+              if(r.top<56) window.scrollBy(0,r.top-56);
               else if(r.bottom>innerHeight-64) window.scrollBy(0,r.bottom-(innerHeight-64));
             }catch(e){}
           };
