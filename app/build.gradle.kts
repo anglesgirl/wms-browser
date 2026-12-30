@@ -11,8 +11,8 @@ android {
         applicationId = "com.anglesgirl.wmsbrowser"
         minSdk = 23   // 安卓 6.0（扫码枪系统）
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.7.2"
+        versionCode = 10
+        versionName = "0.7.3"
     }
 
     buildTypes {

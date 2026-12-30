@@ -59,6 +59,24 @@ class MainActivity : AppCompatActivity() {
     private val textBuf = StringBuilder()
     private val flushTextRunnable = Runnable { flushTextBuffer(false) }
 
+    // 页面当前焦点类型（JS focusin/轮询经 Bridge 上报）：
+    // editable=可编辑输入框，activatable=按钮/链接/下拉/勾选等可激活元素，other=body/无焦点。
+    // 非输入框状态下回车/空格/字符不能再无条件截获注入第一个输入框（v0.7.2 实测：
+    // 焦点在按钮上按回车永远点不到按钮），要按焦点类型分发。
+    @Volatile private var focusKind = "other"
+
+    // 非输入框状态攒下的手动按键（原始 KeyEvent），flush 时判定：
+    // 快速连发=扫码枪整串注入输入框；慢速=手动按键，原样重放给 WebView 走原生通道，
+    // 这样按钮回车/空格激活、下拉选字、页面快捷键都是可信事件。
+    private val pendingKeyEvents = mutableListOf<KeyEvent>()
+    private var pendingFirstAt = 0L
+    private var pendingLastAt = 0L
+    private var pendingForceScan = false // ACTION_MULTIPLE 整串必是扫码枪
+
+    // 按下已被我们截获的键，其抬起也要吞掉，避免 WebView 再处理一遍；
+    // 按下放行原生通道的键，抬起必须同样放行（空格激活在抬起时触发）。
+    private val swallowedUpCodes = mutableSetOf<Int>()
+
     private val prefs get() = getSharedPreferences("wms", Context.MODE_PRIVATE)
     private var keepAlive: Boolean
         get() = prefs.getBoolean("keepalive", true)
@@ -99,7 +117,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemUi()
+        if (hasFocus) {
+            hideSystemUi()
+            // 原生焦点必须在 WebView 上，否则放行原生的回车/快捷键落空
+            webView?.let { if (!it.hasFocus()) it.requestFocus() }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
@@ -136,6 +158,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
+                focusKind = "other" // 新页面焦点未知，等注入的钩子回报当前焦点
                 injectPageHooks()
                 hideKeyboard()
             }
@@ -186,6 +209,12 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { webView?.allowImeOnce = true }
         }
 
+        /** 页面焦点类型变化时上报，决定物理键盘按键怎么分发。 */
+        @JavascriptInterface
+        fun reportFocus(kind: String) {
+            focusKind = kind
+        }
+
         @JavascriptInterface
         fun sessionExpired() {
             runOnUiThread {
@@ -232,6 +261,37 @@ class MainActivity : AppCompatActivity() {
               setTimeout(function(){window.__wmsEnsureVisible(t);},50);
             }
           },true);
+
+          // 焦点类型上报：原生层据此分发物理键盘（输入框=注入文本，
+          // 按钮/下拉等=原生通道激活，body=快捷键/扫码判定）
+          var lastKind='';
+          function kindOf(el){
+            if(!el||el===document.body||el===document.documentElement) return 'other';
+            if(el.isContentEditable) return 'editable';
+            var tag=el.tagName;
+            if(tag==='TEXTAREA') return (el.readOnly||el.disabled)?'other':'editable';
+            if(tag==='INPUT'){
+              var t=(el.type||'text').toLowerCase();
+              if(t==='hidden') return 'other';
+              if(['checkbox','radio','button','submit','reset','image','file','range','color']
+                  .indexOf(t)>=0) return 'activatable';
+              return (el.readOnly||el.disabled)?'other':'editable';
+            }
+            if(tag==='SELECT'||tag==='BUTTON') return 'activatable';
+            if(tag==='A'&&el.href) return 'activatable';
+            if(el.getAttribute&&(el.getAttribute('tabindex')!==null||
+               el.getAttribute('role')==='button'||el.getAttribute('role')==='menuitem'))
+              return 'activatable';
+            return 'other';
+          }
+          function reportFocus(){
+            var k=kindOf(document.activeElement);
+            if(k!==lastKind){ lastKind=k; try{WmsNative.reportFocus(k);}catch(e){} }
+          }
+          document.addEventListener('focusin',reportFocus,true);
+          document.addEventListener('focusout',function(){setTimeout(reportFocus,0);},true);
+          setInterval(reportFocus,1000); // SPA 换屏/元素被删时兜底同步
+          reportFocus();
 
           // 手指点中输入框才允许输入法；JS focus/扫码/方向键不走这里
           document.addEventListener('touchstart',function(e){
@@ -342,59 +402,128 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // 文本模式扫码枪可能整串发 ACTION_MULTIPLE
+        // 文本模式扫码枪可能整串发 ACTION_MULTIPLE（必是扫码，整串注入输入框）
         if (event.action == KeyEvent.ACTION_MULTIPLE) {
             val chars = event.characters
             if (!chars.isNullOrEmpty()) {
-                bufferText(chars)
+                bufferText(chars, null, forceScan = true)
                 return true
             }
         }
+        if (event.action == KeyEvent.ACTION_UP) {
+            // 按下被截获的键吞掉抬起；按下放行原生的键抬起也放行
+            // （空格/回车激活按钮在抬起/按下时由 Chromium 处理，不能只给一半）
+            if (swallowedUpCodes.remove(event.keyCode)) return true
+            return super.dispatchKeyEvent(event)
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
+            // 回车/空格长按重复不重复激活/提交（方向键重复保留，方便连移焦点）
+            if (event.repeatCount > 0 && (event.keyCode == KeyEvent.KEYCODE_ENTER ||
+                    event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                    event.keyCode == KeyEvent.KEYCODE_SPACE)
+            ) {
+                swallowUp(event)
+                return true
+            }
+            val editable = focusKind == "editable"
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> { flushTextBuffer(false); return dpad("up") }
-                KeyEvent.KEYCODE_DPAD_DOWN -> { flushTextBuffer(false); return dpad("down") }
-                KeyEvent.KEYCODE_DPAD_LEFT -> { flushTextBuffer(false); return dpad("left") }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> { flushTextBuffer(false); return dpad("right") }
-                KeyEvent.KEYCODE_MENU -> { flushTextBuffer(false); showMenu(); return true }
-                KeyEvent.KEYCODE_BACK -> { flushTextBuffer(false); onBackPressed(); return true }
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    // 扫码后缀回车 / 手动回车：先注入攒的字符，再给页面发 Enter 事件
-                    flushTextBuffer(true)
-                    return true
+                KeyEvent.KEYCODE_DPAD_UP -> { flushTextBuffer(false); swallowUp(event); return dpad("up") }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { flushTextBuffer(false); swallowUp(event); return dpad("down") }
+                KeyEvent.KEYCODE_DPAD_LEFT -> { flushTextBuffer(false); swallowUp(event); return dpad("left") }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { flushTextBuffer(false); swallowUp(event); return dpad("right") }
+                KeyEvent.KEYCODE_MENU -> { flushTextBuffer(false); swallowUp(event); showMenu(); return true }
+                KeyEvent.KEYCODE_BACK -> { flushTextBuffer(false); swallowUp(event); onBackPressed(); return true }
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_DPAD_CENTER -> {
+                    if (editable || textBuf.isNotEmpty()) {
+                        // 输入框回车 / 扫码后缀回车：注入攒的字符后给输入框发 Enter。
+                        // 非输入框但缓冲里有快速连发字符时 flush 内判定为扫码同样走这条。
+                        flushTextBuffer(true)
+                        swallowUp(event)
+                        return true
+                    }
+                    // 非输入框（按钮/链接/下拉/body）：放行原生通道，
+                    // Chromium 自己激活聚焦元素/派发页面回车处理，不再劫持到第一个输入框。
+                    // 确认键（DPAD_CENTER）WebView 不一定认，映射成原生回车。
+                    if (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+                        val wv = webView
+                        if (wv != null) {
+                            if (!wv.hasFocus()) wv.requestFocus()
+                            wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                            wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                        }
+                        swallowUp(event)
+                        return true
+                    }
+                    return passNative(event)
                 }
                 KeyEvent.KEYCODE_DEL -> {
                     if (textBuf.isNotEmpty()) {
                         textBuf.deleteCharAt(textBuf.length - 1)
+                        if (pendingKeyEvents.isNotEmpty())
+                            pendingKeyEvents.removeAt(pendingKeyEvents.size - 1)
                         scheduleFlush()
-                    } else {
-                        deleteCharBeforeCursor()
+                        swallowUp(event)
+                        return true
                     }
-                    return true
+                    if (editable) {
+                        deleteCharBeforeCursor()
+                        swallowUp(event)
+                        return true
+                    }
+                    return passNative(event) // 非输入框退格交给页面
                 }
-                KeyEvent.KEYCODE_TAB -> { flushTextBuffer(false); return dpad("down") }
+                KeyEvent.KEYCODE_TAB -> {
+                    if (editable) {
+                        flushTextBuffer(false)
+                        swallowUp(event)
+                        return dpad(if (event.isShiftPressed) "up" else "down")
+                    }
+                    return passNative(event) // 非输入框 Tab 按页面顺序移焦点（含 Shift+Tab）
+                }
                 else -> {
-                    // 文本模式（模拟键盘）：可打印字符截获注入聚焦输入框。
-                    // NoImeWebView 拦了 InputConnection，模拟键盘走系统通道进不去，
-                    // 必须在这里接；软键盘走 InputConnection 不经此路，不会重复。
+                    // 可打印字符（含空格）：先攒一小批，flush 时按焦点+速度判定去向。
+                    // NoImeWebView 拦了 InputConnection，模拟键盘/扫码走系统通道
+                    // 进不了输入框，必须在这里接；软键盘走 InputConnection 不经此路。
+                    // Ctrl/Alt/Meta 组合是快捷键，直接放行原生。
                     if (!event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed) {
                         val uc = event.unicodeChar
                         if (uc != 0 && !Character.isISOControl(uc)) {
-                            bufferText(uc.toChar().toString())
+                            bufferText(uc.toChar().toString(), event, forceScan = false)
+                            swallowUp(event)
                             return true
                         }
                     }
+                    // Esc/F1-F12/PgUp/PgDn/Home/End/Insert/ForwardDel 等：
+                    // 放行原生通道给页面（确保 WebView 有原生焦点，否则按键落空）
+                    return passNative(event)
                 }
             }
         }
-        // 已截获字符的抬起事件也吞掉，避免 WebView 再处理一遍
-        if (event.action == KeyEvent.ACTION_UP && event.unicodeChar != 0 &&
-            !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed
-        ) return true
         return super.dispatchKeyEvent(event)
     }
 
-    private fun bufferText(s: String) {
+    private fun swallowUp(event: KeyEvent) {
+        swallowedUpCodes.add(event.keyCode)
+    }
+
+    /** 放行原生通道：先保证 WebView 有原生焦点，再走默认分发（按下抬起成对）。 */
+    private fun passNative(event: KeyEvent): Boolean {
+        flushTextBuffer(false)
+        val wv = webView
+        if (wv != null && !wv.hasFocus()) wv.requestFocus()
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun bufferText(s: String, event: KeyEvent?, forceScan: Boolean) {
+        if (textBuf.isEmpty()) {
+            pendingFirstAt = event?.eventTime ?: System.currentTimeMillis()
+            pendingForceScan = false
+        }
+        pendingLastAt = event?.eventTime ?: System.currentTimeMillis()
+        if (forceScan) pendingForceScan = true
+        if (event != null) pendingKeyEvents.add(KeyEvent(event))
         textBuf.append(s)
         scheduleFlush()
     }
@@ -408,12 +537,39 @@ class MainActivity : AppCompatActivity() {
     private fun jsEscape(s: String) = s.replace("\\", "\\\\").replace("'", "\\'")
         .replace("\n", "\\n").replace("\r", "")
 
-    /** 把攒下的文本注入聚焦输入框（无聚焦则找第一个可见输入框）；thenEnter 时随后发 Enter 事件。 */
+    /**
+     * 处理攒下的按键，thenEnter 表示紧跟一个回车：
+     * - 焦点在可编辑输入框，或快速连发（扫码枪，≥4 字符且平均间隔 ≤35ms，
+     *   或 ACTION_MULTIPLE 整串）：整串注入输入框（无聚焦找第一个可见输入框），
+     *   thenEnter 时给该输入框发 Enter 事件（扫码后缀/手动回车提交）。
+     * - 非输入框慢速手动按键：原始 KeyEvent 原样重放给 WebView 走原生通道，
+     *   空格激活按钮、下拉选字、菜单数字/字母快捷键都按页面原生行为走；
+     *   thenEnter 时补发原生回车按下/抬起，激活聚焦元素。
+     */
     private fun flushTextBuffer(thenEnter: Boolean) {
         handler.removeCallbacks(flushTextRunnable)
         val text = textBuf.toString()
         textBuf.setLength(0)
+        val pending = pendingKeyEvents.toList()
+        pendingKeyEvents.clear()
+        val forceScan = pendingForceScan
+        pendingForceScan = false
         if (text.isEmpty() && !thenEnter) return
+        val scanBurst = forceScan ||
+            (text.length >= 4 && pendingLastAt - pendingFirstAt <= text.length * 35L)
+        if (focusKind != "editable" && !scanBurst) {
+            val wv = webView ?: return
+            if (!wv.hasFocus()) wv.requestFocus()
+            for (ev in pending) {
+                wv.dispatchKeyEvent(ev)
+                wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, ev.keyCode))
+            }
+            if (thenEnter) {
+                wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+            }
+            return
+        }
         hideKeyboard()
         val esc = jsEscape(text)
         val enterJs = if (thenEnter) """
@@ -521,7 +677,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, if (keepAlive) "保活已开" else "保活已关", Toast.LENGTH_SHORT).show()
                     }
                     2 -> AlertDialog.Builder(this).setTitle("扫码模式")
-                        .setMessage("广播模式和文本模式（模拟键盘）都支持，扫码枪里设哪种都行。\n\n文本模式：扫码字符直接进当前聚焦的输入框，后缀回车会触发页面回车。没聚焦时自动进第一个可见输入框。")
+                        .setMessage("广播模式和文本模式（模拟键盘）都支持，扫码枪里设哪种都行。\n\n文本模式：扫码字符直接进当前聚焦的输入框，后缀回车会触发页面回车。没聚焦时自动进第一个可见输入框。\n\n非输入框状态：方向键移焦点，回车/空格激活聚焦的按钮，数字/字母等按键按页面快捷键走。")
                         .setPositiveButton("知道了", null).show()
                     3 -> showCrashLog()
                     4 -> { crashFile().delete(); Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show() }
