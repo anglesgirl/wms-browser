@@ -194,8 +194,33 @@ class MainActivity : AppCompatActivity() {
           if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}
           m.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes');
           var st=document.createElement('style');
-          st.textContent=':focus{outline:3px solid #ff9800 !important;outline-offset:1px;}';
+          // 焦点框不贴顶：页面顶部留白 + 滚动偏移（老 WebView 不认 scroll-margin，
+          // 靠下面 __wmsEnsureVisible 手动偏移兜底）
+          st.textContent=
+            ':focus{outline:3px solid #ff9800 !important;outline-offset:1px;}'+
+            'html{scroll-padding-top:96px !important;}'+
+            'body{padding-top:48px !important;}'+
+            'input,textarea,select,button,a[href],[tabindex]'+
+            '{scroll-margin-top:96px !important;scroll-margin-bottom:64px !important;}';
           document.head.appendChild(st);
+
+          // 把元素滚进可视区且距顶至少96px、距底至少64px，焦点框/光标不贴边
+          window.__wmsEnsureVisible=function(el){
+            try{
+              el.scrollIntoView({block:'nearest',inline:'nearest'});
+              var r=el.getBoundingClientRect();
+              if(r.top<96) window.scrollBy(0,r.top-96);
+              else if(r.bottom>innerHeight-64) window.scrollBy(0,r.bottom-(innerHeight-64));
+            }catch(e){}
+          };
+
+          // 页面自动聚焦/点选时也保证焦点框不贴顶贴底
+          document.addEventListener('focusin',function(e){
+            var t=e.target;
+            if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.tagName==='BUTTON')){
+              setTimeout(function(){window.__wmsEnsureVisible(t);},50);
+            }
+          },true);
 
           // 手指点中输入框才允许输入法；JS focus/扫码/方向键不走这里
           document.addEventListener('touchstart',function(e){
@@ -275,7 +300,7 @@ class MainActivity : AppCompatActivity() {
             });
             if(best){ best.focus(); scrollIt(best); return 'moved'; }
             return 'edge';
-            function scrollIt(el){ try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){} }
+            function scrollIt(el){ if(window.__wmsEnsureVisible)__wmsEnsureVisible(el); }
           };
         })();
         """.trimIndent()
@@ -418,7 +443,7 @@ class MainActivity : AppCompatActivity() {
                       el.value=(el.value||'')+text;
                     }
                     try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(err){}
-                    try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(err){}
+                    try{if(window.__wmsEnsureVisible)__wmsEnsureVisible(el);}catch(err){}
                   }
                   $enterJs
                   return 'ok';
@@ -550,7 +575,7 @@ class MainActivity : AppCompatActivity() {
                       el.focus(); el.value='$esc';
                       try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
                       try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
-                      try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
+                      try{if(window.__wmsEnsureVisible)__wmsEnsureVisible(el);}catch(e){}
                       return 'ok';
                     })();
                     """.trimIndent(), null
